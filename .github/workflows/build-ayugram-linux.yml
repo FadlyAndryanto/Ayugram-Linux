@@ -1,0 +1,475 @@
+name: Build AyuGram Linux
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Branch, tag, or full commit SHA (empty = latest official release)"
+        required: false
+        type: string
+        default: ""
+
+      rebuild:
+        description: "Rebuild and replace an existing release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ayugram-linux-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Release Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+
+      - name: Checkout builder repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve upstream version
+        id: source
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_REF: ${{ inputs.source_ref }}
+          REBUILD: ${{ inputs.rebuild }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM="https://github.com/AyuGram/AyuGramDesktop.git"
+          OFFICIAL=false
+
+          if [[ "$EVENT" == "schedule" || -z "$INPUT_REF" ]]; then
+            SOURCE_REF=$(gh api \
+              repos/AyuGram/AyuGramDesktop/releases/latest \
+              --jq '.tag_name')
+
+            OFFICIAL=true
+          else
+            SOURCE_REF="$INPUT_REF"
+          fi
+
+          [[ -n "$SOURCE_REF" && "$SOURCE_REF" != "null" ]] || {
+            echo "Unable to resolve upstream version."
+            exit 1
+          }
+
+          if [[ "$SOURCE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            SOURCE_REF="${SOURCE_REF,,}"
+          else
+            git check-ref-format "refs/heads/$SOURCE_REF"
+          fi
+
+          echo "Fetching AyuGram: $SOURCE_REF"
+
+          git fetch --no-tags --depth=1 \
+            "$UPSTREAM" "$SOURCE_REF"
+
+          SOURCE_SHA=$(git rev-parse 'FETCH_HEAD^{commit}')
+          SHORT_SHA="${SOURCE_SHA:0:12}"
+
+          if [[ "$OFFICIAL" == "true" ]]; then
+            RELEASE_TAG="ayugram-${SOURCE_REF}"
+            RELEASE_TITLE="AyuGram Linux ${SOURCE_REF}"
+          else
+            SAFE_REF=$(printf '%s' "$SOURCE_REF" |
+              sed -E 's/[^A-Za-z0-9._-]+/-/g')
+
+            RELEASE_TAG="ayugram-manual-${SHORT_SHA}"
+            RELEASE_TITLE="AyuGram Linux ${SAFE_REF} (${SHORT_SHA})"
+          fi
+
+          {
+            echo "source_ref=$SOURCE_REF"
+            echo "source_sha=$SOURCE_SHA"
+            echo "short_sha=$SHORT_SHA"
+            echo "release_tag=$RELEASE_TAG"
+            echo "release_title=$RELEASE_TITLE"
+          } >> "$GITHUB_OUTPUT"
+
+          if gh release view "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+
+            if [[ "$EVENT" == "workflow_dispatch" && "$REBUILD" == "true" ]]; then
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              echo "Existing release will be replaced."
+            else
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Release already exists. Skipping."
+            fi
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout upstream source
+        if: steps.source.outputs.skip != 'true'
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+
+          git checkout --detach "$SOURCE_SHA"
+
+          git submodule sync --recursive
+          git submodule update --init --recursive --depth 1
+
+      - name: Setup build environment
+        if: steps.source.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+
+          mkdir -p .ccache .github-deps release
+
+          for tool in tar gzip sha256sum strip readelf; do
+            command -v "$tool" >/dev/null || {
+              echo "Missing required tool: $tool"
+              exit 1
+            }
+          done
+
+      - name: Restore compiler cache
+        if: steps.source.outputs.skip != 'true'
+        id: ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: ayugram-ccache-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ayugram-ccache-${{ runner.os }}-
+
+      - name: Build AyuGram
+        id: build
+        if: steps.source.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+
+          ADA_REF=$(sed -nE \
+            's/^[[:space:]]*git clone -b (v[^[:space:]]+)[[:space:]]+--depth=1[[:space:]]+https:\/\/github\.com\/ada-url\/ada\.git.*/\1/p' \
+            Telegram/build/docker/centos_env/Dockerfile | head -n1)
+
+          [[ -n "$ADA_REF" ]] || {
+            echo "Could not detect Ada version."
+            exit 1
+          }
+
+          TL_URL="https://github.com/dkaraush/tlottie.git"
+          TL_REF="4b940c7942fbde8ee56f10f39a5224a4153bd91e"
+          RUST_TOOLCHAIN="1.96.1"
+
+          PATCHES_URL=""
+          PATCHES_REF=""
+
+          echo "Ada: $ADA_REF"
+          echo "TLottie: $TL_REF"
+          echo "Rust: $RUST_TOOLCHAIN"
+
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e CCACHE_DIR=/usr/src/tdesktop/.ccache \
+            -e CCACHE_MAXSIZE=5G \
+            -e CCACHE_COMPILERCHECK=content \
+            -e CCACHE_UMASK=002 \
+            -v "$GITHUB_WORKSPACE:/usr/src/tdesktop" \
+            -w /usr/src/tdesktop \
+            ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
+            bash -euo pipefail -c '
+              ADA_REF="$1"
+              TL_URL="$2"
+              TL_REF="$3"
+              PATCHES_URL="$4"
+              PATCHES_REF="$5"
+              RUST_TOOLCHAIN="$6"
+
+              mkdir -p .github-deps
+
+              ccache -z || true
+
+              ADA_PREFIX="$PWD/.github-deps/ada-install"
+
+              git clone \
+                --depth=1 \
+                --branch "$ADA_REF" \
+                https://github.com/ada-url/ada.git \
+                .github-deps/ada-src
+
+              cmake \
+                -S .github-deps/ada-src \
+                -B .github-deps/ada-build \
+                -DADA_TESTING=OFF \
+                -DADA_TOOLS=OFF \
+                -DADA_INCLUDE_URL_PATTERN=OFF \
+                -DCMAKE_INSTALL_PREFIX="$ADA_PREFIX"
+
+              cmake --build .github-deps/ada-build \
+                --parallel "$(nproc)"
+
+              cmake --install .github-deps/ada-build
+
+              ADA_CONFIG=$(find "$ADA_PREFIX" -type f \
+                \( -name "adaConfig.cmake" \
+                -o -name "ada-config.cmake" \) \
+                -print -quit)
+
+              [[ -n "$ADA_CONFIG" ]] || {
+                echo "Ada CMake package not found."
+                exit 1
+              }
+
+              export RUSTUP_HOME="$PWD/.github-deps/rustup"
+              export CARGO_HOME="$PWD/.github-deps/cargo"
+              export CARGO_TARGET_DIR="$PWD/.github-deps/tlottie-target"
+
+              export PATH="$CARGO_HOME/bin:$PATH"
+
+              wget -qO rustup-init.sh https://sh.rustup.rs
+
+              RUSTUP_INIT_SKIP_PATH_CHECK=yes sh rustup-init.sh \
+                -y \
+                --no-modify-path \
+                --profile minimal \
+                --default-toolchain "$RUST_TOOLCHAIN"
+
+              rm rustup-init.sh
+
+              rustup target add --toolchain "$RUST_TOOLCHAIN" \
+                x86_64-unknown-linux-gnu
+
+              git init .github-deps/tlottie-src
+
+              git -C .github-deps/tlottie-src \
+                remote add origin "$TL_URL"
+
+              git -C .github-deps/tlottie-src \
+                fetch --depth=1 origin "$TL_REF"
+
+              git -C .github-deps/tlottie-src \
+                checkout --detach FETCH_HEAD
+
+              if [[ -n "$PATCHES_URL" && -n "$PATCHES_REF" ]]; then
+                git init .github-deps/patches-src
+
+                git -C .github-deps/patches-src \
+                  remote add origin "$PATCHES_URL"
+
+                git -C .github-deps/patches-src \
+                  fetch --depth=1 origin "$PATCHES_REF"
+
+                git -C .github-deps/patches-src \
+                  checkout --detach FETCH_HEAD
+
+                test -f .github-deps/patches-src/tlottie.patch
+
+                git -C .github-deps/tlottie-src \
+                  apply ../patches-src/tlottie.patch
+              fi
+
+              cargo +"$RUST_TOOLCHAIN" rustc \
+                --manifest-path .github-deps/tlottie-src/Cargo.toml \
+                --lib \
+                --release \
+                --locked \
+                --features c-api \
+                --crate-type staticlib \
+                --target x86_64-unknown-linux-gnu \
+                -- --print native-static-libs
+
+              TL_PREFIX="$PWD/.github-deps/tlottie-install"
+
+              mkdir -p "$TL_PREFIX/lib" "$TL_PREFIX/include/tlottie"
+
+              objcopy --strip-debug \
+                "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/libtlottie.a" \
+                "$TL_PREFIX/lib/libtlottie.a"
+
+              install \
+                .github-deps/tlottie-src/include/tlottie.h \
+                "$TL_PREFIX/include/tlottie/tlottie.h"
+
+              /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+                -D TDESKTOP_API_ID=2040 \
+                -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
+                -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON \
+                "-Dada_DIR=$(dirname "$ADA_CONFIG")" \
+                "-DDESKTOP_APP_TLOTTIE_LIBRARY=$TL_PREFIX/lib/libtlottie.a" \
+                "-DDESKTOP_APP_TLOTTIE_INCLUDE_DIR=$TL_PREFIX/include/tlottie"
+
+              echo "Compiler cache statistics:"
+              ccache -s || true
+
+            ' _ "$ADA_REF" "$TL_URL" "$TL_REF" \
+                "$PATCHES_URL" "$PATCHES_REF" "$RUST_TOOLCHAIN"
+
+          test -x out/Release/AyuGram
+
+          {
+            echo "ada_ref=$ADA_REF"
+            echo "tlottie_ref=$TL_REF"
+            echo "rust_toolchain=$RUST_TOOLCHAIN"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Save compiler cache
+        if: steps.source.outputs.skip != 'true' && success()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Package AyuGram
+        id: package
+        if: steps.source.outputs.skip != 'true'
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+
+          APP_DIR="out/Release"
+          APP="$APP_DIR/AyuGram"
+
+          test -x "$APP"
+          readelf -h "$APP" >/dev/null
+
+          echo "Original executable size:"
+          du -h "$APP"
+
+          strip --strip-unneeded "$APP"
+
+          echo "Stripped executable size:"
+          du -h "$APP"
+
+          mkdir -p release
+
+          SHORT_SHA="${SOURCE_SHA:0:12}"
+          ARCHIVE="AyuGram-Linux-x86_64-${SHORT_SHA}.tar.gz"
+
+          tar -czf "release/${ARCHIVE}" \
+            -C "$APP_DIR" AyuGram
+
+          gzip -t "release/${ARCHIVE}"
+
+          CONTENTS=$(tar -tzf "release/${ARCHIVE}")
+
+          [[ "$CONTENTS" == "AyuGram" ]] || {
+            echo "Unexpected archive contents:"
+            printf '%s\n' "$CONTENTS"
+            exit 1
+          }
+
+          cd release
+          sha256sum "$ARCHIVE" > SHA256SUMS.txt
+
+          echo "archive=$ARCHIVE" >> "$GITHUB_OUTPUT"
+
+          echo "Final archive:"
+          du -h "$ARCHIVE"
+
+          echo "Archive contents:"
+          tar -tzf "$ARCHIVE"
+
+
+      - name: Publish GitHub Release
+        if: steps.source.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.source.outputs.release_title }}
+          SOURCE_REF: ${{ steps.source.outputs.source_ref }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          BUILDER_SHA: ${{ github.sha }}
+          ADA_REF: ${{ steps.build.outputs.ada_ref }}
+          TLOTTIE_REF: ${{ steps.build.outputs.tlottie_ref }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+
+            if [[ "$REBUILD" == "true" ]]; then
+              gh release delete "$RELEASE_TAG" \
+                --repo "$GITHUB_REPOSITORY" \
+                --cleanup-tag \
+                --yes
+            else
+              echo "Release already exists."
+              exit 1
+            fi
+          fi
+
+          NOTES=$(cat <<EOF
+          ## AyuGram Linux x86_64
+
+          Unofficial community-built AyuGram binary.
+
+          - **Upstream:** https://github.com/AyuGram/AyuGramDesktop
+          - **Source ref:** \`${SOURCE_REF}\`
+          - **Source commit:** \`${SOURCE_SHA}\`
+          - **Ada:** \`${ADA_REF}\`
+          - **TLottie:** \`${TLOTTIE_REF}\`
+          - **Architecture:** Linux x86_64
+
+          ### Automatic Updates
+
+          Disabled at compile time.
+
+          To update, download the newer release and replace your existing executable.
+
+          ### Installation
+
+          Extract the archive and run:
+
+          \`\`\`bash
+          chmod +x AyuGram
+          ./AyuGram
+          \`\`\`
+
+          ### Checksums
+
+          Verify the archive using \`SHA256SUMS.txt\`.
+
+          These are unofficial community-built binaries.
+          EOF
+          )
+
+          gh release create "$RELEASE_TAG" \
+            "release/$ARCHIVE" \
+            "release/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$RELEASE_TITLE" \
+            --notes "$NOTES" \
+            --target "$BUILDER_SHA"
+
+      - name: Build summary
+        if: always()
+        env:
+          SOURCE_REF: ${{ steps.source.outputs.source_ref }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
+          SKIP: ${{ steps.source.outputs.skip }}
+        run: |
+          {
+            echo "## AyuGram Linux Build"
+            echo ""
+            echo "- Upstream: \`${SOURCE_REF}\`"
+            echo "- Commit: \`${SOURCE_SHA}\`"
+            echo "- Release: \`${RELEASE_TAG}\`"
+            echo "- Architecture: Linux x86_64"
+            echo "- Automatic updates: Disabled"
+            echo "- Archive: tar.gz"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$SKIP" == "true" ]]; then
+            echo "- Status: Already released, skipped." >> "$GITHUB_STEP_SUMMARY"
+          fi
