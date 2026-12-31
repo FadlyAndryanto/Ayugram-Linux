@@ -112,8 +112,9 @@ jobs:
             block=$(grep -A8 -F "$repo" "$DOCKERFILE" || true)
             ref=$(printf '%s\n' "$block" \
               | grep -Eo '(-b|--branch|checkout|reset[[:space:]]+--hard)[[:space:]]+[^[:space:]\\;&'\''"]+' \
-              | head -n1 \
-              | awk '{print $NF}' || true)
+              | awk '{print $NF}' \
+              | grep -Ev '^(FETCH_HEAD|HEAD|-|\$)' \
+              | head -n1 || true)
             if [[ -z "$ref" ]]; then
               ref=$(printf '%s\n' "$block" | grep -Eo '\b[0-9a-f]{40}\b' | head -n1 || true)
             fi
