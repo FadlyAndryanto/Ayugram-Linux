@@ -82,7 +82,6 @@ jobs:
           {
             echo "source_ref=$SOURCE_REF"
             echo "source_sha=$SOURCE_SHA"
-            echo "short_sha=$SHORT_SHA"
             echo "release_tag=$RELEASE_TAG"
             echo "release_title=$RELEASE_TITLE"
           } >> "$GITHUB_OUTPUT"
@@ -92,164 +91,151 @@ jobs:
           set -euo pipefail
           docker pull ghcr.io/telegramdesktop/tdesktop/centos_env:latest
 
-          docker run --rm --user 0:0 \
+          docker run -i --rm --user 0:0 \
             -v "$PWD/AyuGramDesktop:/usr/src/tdesktop" \
             -w /usr/src/tdesktop \
             ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
-            bash -lc '
-              set -euo pipefail
-              git config --global --add safe.directory "*"
-
-              DOCKERFILE="/usr/src/tdesktop/Telegram/build/docker/centos_env/Dockerfile"
-              DEPS_DIR="/usr/src/tdesktop/.github-deps"
-              mkdir -p "$DEPS_DIR"
-
-              export PATH="$HOME/.cargo/bin:$PATH"
-              [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env" || true
-
-              extract_git_ref() {
-                local repo_pattern="$1"
-                awk -v pat="$repo_pattern" "
-                  /^[[:space:]]*(RUN|COPY|ADD|ENV|ARG|WORKDIR|FROM)[[:space:]]/ {
-                    if (found) exit
-                  }
-                  \$0 ~ pat {
-                    found=1
-                    if (match(\$0, /(-b|--branch)[[:space:]]+[^[:space:]\\\\]+/)) {
-                      s=substr(\$0, RSTART, RLENGTH)
-                      sub(/^(-b|--branch)[[:space:]]+/, \"\", s)
-                      print s
-                      exit
-                    }
-                    next
-                  }
-                  found && /git clone/ { exit }
-                  found && /git checkout/ {
-                    for (i=1; i<=NF; i++) {
-                      if (\$i == \"checkout\" && (i+1)<=NF) {
-                        val=\$(i+1)
-                        if (val != \"-b\" && val != \"--detach\") {
-                          print val
-                          exit
-                        }
-                      }
-                    }
-                  }
-                " "$DOCKERFILE" | tr -d "\\\r\"'\''" || true
-              }
-
-              has_lib() {
-                find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 -maxdepth 2 -name "$1" 2>/dev/null | grep -q .
-              }
-
-              has_cmake_config() {
-                find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 /usr/local/share /usr/share \
-                  -maxdepth 4 \( -name "${1}Config.cmake" -o -name "${1}-config.cmake" \) 2>/dev/null | grep -q .
-              }
-
-              BOOST_VER=$(grep -Eo "boost_[0-9]+_[0-9]+_[0-9]+" "$DOCKERFILE" | head -n1 | sed "s/boost_//;s/_/./g" || true)
-              BOOST_VER="${BOOST_VER:-1.92.0}"
-              ADA_REF=$(extract_git_ref "ada-url/ada")
-              TG_OWT_REF=$(extract_git_ref "desktop-app/tg_owt")
-              TLOTTIE_REF=$(extract_git_ref "dkaraush/tlottie")
-              RUST_TOOLCHAIN=$(grep -Eo "RUST_TOOLCHAIN=[^ \\\\]+" "$DOCKERFILE" | head -n1 | cut -d= -f2 | tr -d "\"'\''" || true)
-
-              echo "Detected: boost=${BOOST_VER} ada=${ADA_REF:-fallback} tg_owt=${TG_OWT_REF:-fallback} tlottie=${TLOTTIE_REF:-fallback} rust=${RUST_TOOLCHAIN:-default}"
-
-              if ! has_lib "libboost_regex.a"; then
-                BOOST_UNDERSCORE="${BOOST_VER//./_}"
-                BOOST_SRC="$DEPS_DIR/boost-src"
-                rm -rf "$BOOST_SRC"
-                mkdir -p "$BOOST_SRC"
-                curl -fSL "https://archives.boost.io/release/${BOOST_VER}/source/boost_${BOOST_UNDERSCORE}.tar.gz" \
-                  | tar -xz --strip-components=1 -C "$BOOST_SRC"
-                (
-                  cd "$BOOST_SRC"
-                  ./bootstrap.sh --with-libraries=regex --prefix=/usr/local
-                  ./b2 -j"$(nproc)" --with-regex link=static threading=multi variant=release install
-                )
-              fi
-
-              if [[ -f /usr/src/tdesktop/cmake/external/ada/CMakeLists.txt ]] && ! has_cmake_config "ada"; then
-                ADA_DIR="$DEPS_DIR/ada"
-                rm -rf "$ADA_DIR"
-                git clone --depth 1 https://github.com/ada-url/ada.git "$ADA_DIR"
-                if [[ -n "$ADA_REF" ]]; then
-                  git -C "$ADA_DIR" fetch --depth 1 origin "$ADA_REF"
-                  git -C "$ADA_DIR" checkout FETCH_HEAD
-                fi
-                cmake -S "$ADA_DIR" -B "$ADA_DIR/build" -G Ninja \
-                  -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_INSTALL_PREFIX=/usr/local \
-                  -DADA_TESTING=OFF \
-                  -DADA_TOOLS=OFF
-                cmake --build "$ADA_DIR/build" --parallel "$(nproc)"
-                cmake --install "$ADA_DIR/build"
-              fi
-
-              if [[ -n "$TG_OWT_REF" ]] || { [[ -f /usr/src/tdesktop/cmake/external/webrtc/CMakeLists.txt ]] && ! has_cmake_config "tg_owt"; }; then
-                if pkg-config --exists libpipewire-0.3; then
-                  PIPEWIRE_FLAG="-DTG_OWT_DLOPEN_PIPEWIRE=ON"
-                else
-                  PIPEWIRE_FLAG="-DTG_OWT_USE_PIPEWIRE=OFF"
-                fi
-                TG_OWT_DIR="$DEPS_DIR/tg_owt"
-                rm -rf "$TG_OWT_DIR"
-                git clone --depth 1 https://github.com/desktop-app/tg_owt.git "$TG_OWT_DIR"
-                if [[ -n "$TG_OWT_REF" ]]; then
-                  git -C "$TG_OWT_DIR" fetch --depth 1 origin "$TG_OWT_REF"
-                  git -C "$TG_OWT_DIR" checkout FETCH_HEAD
-                fi
-                git -C "$TG_OWT_DIR" submodule update --init --recursive --depth 1
-                cmake -S "$TG_OWT_DIR" -B "$TG_OWT_DIR/build" -G Ninja \
-                  -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_INSTALL_PREFIX=/usr/local \
-                  "$PIPEWIRE_FLAG"
-                cmake --build "$TG_OWT_DIR/build" --parallel "$(nproc)"
-                cmake --install "$TG_OWT_DIR/build"
-              fi
-
-              if [[ -f /usr/src/tdesktop/cmake/external/tlottie/CMakeLists.txt ]] && ! has_lib "libtlottie.*"; then
-                TLOTTIE_DIR="$DEPS_DIR/tlottie"
-                rm -rf "$TLOTTIE_DIR"
-                git clone --depth 1 https://github.com/dkaraush/tlottie.git "$TLOTTIE_DIR"
-                if [[ -n "$TLOTTIE_REF" ]]; then
-                  git -C "$TLOTTIE_DIR" fetch --depth 1 origin "$TLOTTIE_REF"
-                  git -C "$TLOTTIE_DIR" checkout FETCH_HEAD
-                fi
-                (
-                  cd "$TLOTTIE_DIR"
-                  if [[ -n "$RUST_TOOLCHAIN" ]] && command -v rustup >/dev/null 2>&1; then
-                    rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal || true
-                    cargo "+${RUST_TOOLCHAIN}" rustc --release --features c-api --lib --crate-type staticlib
-                  else
-                    cargo rustc --release --features c-api --lib --crate-type staticlib
-                  fi
-                )
-                install -Dm644 "$TLOTTIE_DIR/target/release/libtlottie.a" /usr/local/lib/libtlottie.a
-                install -Dm644 "$TLOTTIE_DIR/include/tlottie.h" /usr/local/include/tlottie.h
-              fi
-
-              ldconfig || true
-
-              /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
-                -D TDESKTOP_API_ID=2040 \
-                -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
-                -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
-
-              test -x /usr/src/tdesktop/out/Release/AyuGram
-            '
-
-      - name: Package release archive
-        env:
-          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
-        run: |
+            bash -s << 'EOF'
           set -euo pipefail
-          ARCHIVE="AyuGram-Linux-x64-${RELEASE_TAG}.tar.gz"
-          tar -C AyuGramDesktop/out/Release -czf "$ARCHIVE" AyuGram
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          git config --global --add safe.directory "*"
 
-      - name: Publish GitHub release
+          DOCKERFILE="/usr/src/tdesktop/Telegram/build/docker/centos_env/Dockerfile"
+          DEPS_DIR="/usr/src/tdesktop/.github-deps"
+          mkdir -p "$DEPS_DIR"
+
+          export PATH="$HOME/.cargo/bin:$PATH"
+          [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env" || true
+
+          extract_git_ref() {
+            local repo="$1"
+            local block ref
+            block=$(grep -A8 -F "$repo" "$DOCKERFILE" || true)
+            ref=$(printf '%s\n' "$block" \
+              | grep -Eo '(-b|--branch|checkout|reset[[:space:]]+--hard)[[:space:]]+[^[:space:]\\;&'\''"]+' \
+              | head -n1 \
+              | awk '{print $NF}' || true)
+            if [[ -z "$ref" ]]; then
+              ref=$(printf '%s\n' "$block" | grep -Eo '\b[0-9a-f]{40}\b' | head -n1 || true)
+            fi
+            printf '%s' "$ref"
+          }
+
+          has_lib() {
+            find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 -maxdepth 2 -name "$1" 2>/dev/null | grep -q .
+          }
+
+          has_cmake_config() {
+            find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 /usr/local/share /usr/share \
+              -maxdepth 4 \( -name "${1}Config.cmake" -o -name "${1}-config.cmake" \) 2>/dev/null | grep -q .
+          }
+
+          BOOST_VER=$(grep -Eo "boost_[0-9]+_[0-9]+_[0-9]+" "$DOCKERFILE" | head -n1 | sed "s/boost_//;s/_/./g" || true)
+          BOOST_VER="${BOOST_VER:-1.92.0}"
+          ADA_REF=$(extract_git_ref "ada-url/ada")
+          TG_OWT_REF=$(extract_git_ref "desktop-app/tg_owt")
+          TLOTTIE_REF=$(extract_git_ref "dkaraush/tlottie")
+          RUST_TOOLCHAIN=$(grep -Eo "RUST_TOOLCHAIN=[^ \\\\]+" "$DOCKERFILE" | head -n1 | cut -d= -f2 | tr -d "\"'" || true)
+
+          echo "Detected: boost=${BOOST_VER} ada=${ADA_REF:-fallback} tg_owt=${TG_OWT_REF:-fallback} tlottie=${TLOTTIE_REF:-fallback} rust=${RUST_TOOLCHAIN:-default}"
+
+          if ! has_lib "libboost_regex.a"; then
+            BOOST_UNDERSCORE="${BOOST_VER//./_}"
+            BOOST_SRC="$DEPS_DIR/boost-src"
+            rm -rf "$BOOST_SRC"
+            mkdir -p "$BOOST_SRC"
+            curl -fSL "https://archives.boost.io/release/${BOOST_VER}/source/boost_${BOOST_UNDERSCORE}.tar.gz" \
+              | tar -xz --strip-components=1 -C "$BOOST_SRC"
+            (
+              cd "$BOOST_SRC"
+              ./bootstrap.sh --with-libraries=regex --prefix=/usr/local
+              ./b2 -j"$(nproc)" --with-regex link=static threading=multi variant=release install
+            )
+          fi
+
+          if [[ -f /usr/src/tdesktop/cmake/external/ada/CMakeLists.txt ]] && ! has_cmake_config "ada"; then
+            ADA_DIR="$DEPS_DIR/ada"
+            rm -rf "$ADA_DIR"
+            git clone --depth 1 https://github.com/ada-url/ada.git "$ADA_DIR"
+            if [[ -n "$ADA_REF" ]]; then
+              git -C "$ADA_DIR" fetch --depth 1 origin "$ADA_REF"
+              git -C "$ADA_DIR" checkout FETCH_HEAD
+            fi
+            cmake -S "$ADA_DIR" -B "$ADA_DIR/build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DADA_TESTING=OFF \
+              -DADA_TOOLS=OFF
+            cmake --build "$ADA_DIR/build" --parallel "$(nproc)"
+            cmake --install "$ADA_DIR/build"
+          fi
+
+          NEED_TG_OWT=false
+          if [[ -n "$TG_OWT_REF" ]]; then
+            NEED_TG_OWT=true
+          elif [[ -f /usr/src/tdesktop/cmake/external/webrtc/CMakeLists.txt ]] && ! has_cmake_config "tg_owt"; then
+            NEED_TG_OWT=true
+          elif grep -rq "cricket::" /usr/src/tdesktop/Telegram/ThirdParty/tgcalls/tgcalls/ 2>/dev/null \
+            && ! grep -rq "namespace cricket" /usr/local/include/tg_owt/ 2>/dev/null; then
+            TG_OWT_REF="5c5c71258777d0196dbb3a09cc37d2f56ead28ab"
+            NEED_TG_OWT=true
+          fi
+
+          if [[ "$NEED_TG_OWT" == "true" ]]; then
+            if pkg-config --exists libpipewire-0.3; then
+              PIPEWIRE_FLAG="-DTG_OWT_DLOPEN_PIPEWIRE=ON"
+            else
+              PIPEWIRE_FLAG="-DTG_OWT_USE_PIPEWIRE=OFF"
+            fi
+            TG_OWT_DIR="$DEPS_DIR/tg_owt"
+            rm -rf "$TG_OWT_DIR"
+            git clone --depth 1 https://github.com/desktop-app/tg_owt.git "$TG_OWT_DIR"
+            if [[ -n "$TG_OWT_REF" ]]; then
+              git -C "$TG_OWT_DIR" fetch --depth 1 origin "$TG_OWT_REF"
+              git -C "$TG_OWT_DIR" checkout FETCH_HEAD
+            fi
+            git -C "$TG_OWT_DIR" submodule update --init --recursive --depth 1
+            cmake -S "$TG_OWT_DIR" -B "$TG_OWT_DIR/build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX=/usr/local \
+              "$PIPEWIRE_FLAG"
+            cmake --build "$TG_OWT_DIR/build" --parallel "$(nproc)"
+            rm -rf /usr/local/include/tg_owt /usr/local/lib/cmake/tg_owt /usr/local/lib64/cmake/tg_owt
+            rm -f /usr/local/lib/libtg_owt.a /usr/local/lib64/libtg_owt.a
+            cmake --install "$TG_OWT_DIR/build"
+          fi
+
+          if [[ -f /usr/src/tdesktop/cmake/external/tlottie/CMakeLists.txt ]] && ! has_lib "libtlottie.*"; then
+            TLOTTIE_DIR="$DEPS_DIR/tlottie"
+            rm -rf "$TLOTTIE_DIR"
+            git clone --depth 1 https://github.com/dkaraush/tlottie.git "$TLOTTIE_DIR"
+            if [[ -n "$TLOTTIE_REF" ]]; then
+              git -C "$TLOTTIE_DIR" fetch --depth 1 origin "$TLOTTIE_REF"
+              git -C "$TLOTTIE_DIR" checkout FETCH_HEAD
+            fi
+            (
+              cd "$TLOTTIE_DIR"
+              if [[ -n "$RUST_TOOLCHAIN" ]] && command -v rustup >/dev/null 2>&1; then
+                rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal || true
+                cargo "+${RUST_TOOLCHAIN}" rustc --release --features c-api --lib --crate-type staticlib
+              else
+                cargo rustc --release --features c-api --lib --crate-type staticlib
+              fi
+            )
+            install -Dm644 "$TLOTTIE_DIR/target/release/libtlottie.a" /usr/local/lib/libtlottie.a
+            install -Dm644 "$TLOTTIE_DIR/include/tlottie.h" /usr/local/include/tlottie.h
+          fi
+
+          ldconfig || true
+
+          /usr/src/tdesktop/Telegram/build/docker/centos_env/build.sh \
+            -D TDESKTOP_API_ID=2040 \
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+
+          test -x /usr/src/tdesktop/out/Release/AyuGram
+          EOF
+
+      - name: Package & publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
@@ -257,6 +243,8 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
           set -euo pipefail
+          ARCHIVE="AyuGram-Linux-x64-${RELEASE_TAG}.tar.gz"
+          tar -C AyuGramDesktop/out/Release -czf "$ARCHIVE" AyuGram
           gh release delete "$RELEASE_TAG" --yes --cleanup-tag || true
           gh release create "$RELEASE_TAG" "$ARCHIVE" \
             --title "$RELEASE_TITLE" \
