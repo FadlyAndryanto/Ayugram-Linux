@@ -92,12 +92,13 @@ jobs:
           set -euo pipefail
           docker pull ghcr.io/telegramdesktop/tdesktop/centos_env:latest
 
-          docker run --rm \
+          docker run --rm --user 0:0 \
             -v "$PWD/AyuGramDesktop:/usr/src/tdesktop" \
             -w /usr/src/tdesktop \
             ghcr.io/telegramdesktop/tdesktop/centos_env:latest \
             bash -lc '
               set -euo pipefail
+              git config --global --add safe.directory "*"
 
               DOCKERFILE="/usr/src/tdesktop/Telegram/build/docker/centos_env/Dockerfile"
               DEPS_DIR="/usr/src/tdesktop/.github-deps"
