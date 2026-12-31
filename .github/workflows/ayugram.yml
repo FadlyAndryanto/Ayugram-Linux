@@ -110,13 +110,41 @@ jobs:
               extract_git_ref() {
                 local repo_pattern="$1"
                 awk -v pat="$repo_pattern" "
-                  \$0 ~ pat { found=1 }
+                  /^[[:space:]]*(RUN|COPY|ADD|ENV|ARG|WORKDIR|FROM)[[:space:]]/ {
+                    if (found) exit
+                  }
+                  \$0 ~ pat {
+                    found=1
+                    if (match(\$0, /(-b|--branch)[[:space:]]+[^[:space:]\\\\]+/)) {
+                      s=substr(\$0, RSTART, RLENGTH)
+                      sub(/^(-b|--branch)[[:space:]]+/, \"\", s)
+                      print s
+                      exit
+                    }
+                    next
+                  }
+                  found && /git clone/ { exit }
                   found && /git checkout/ {
                     for (i=1; i<=NF; i++) {
-                      if (\$i == \"checkout\" && (i+1)<=NF) { print \$(i+1); exit }
+                      if (\$i == \"checkout\" && (i+1)<=NF) {
+                        val=\$(i+1)
+                        if (val != \"-b\" && val != \"--detach\") {
+                          print val
+                          exit
+                        }
+                      }
                     }
                   }
                 " "$DOCKERFILE" | tr -d "\\\r\"'\''" || true
+              }
+
+              has_lib() {
+                find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 -maxdepth 2 -name "$1" 2>/dev/null | grep -q .
+              }
+
+              has_cmake_config() {
+                find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 /usr/local/share /usr/share \
+                  -maxdepth 4 \( -name "${1}Config.cmake" -o -name "${1}-config.cmake" \) 2>/dev/null | grep -q .
               }
 
               BOOST_VER=$(grep -Eo "boost_[0-9]+_[0-9]+_[0-9]+" "$DOCKERFILE" | head -n1 | sed "s/boost_//;s/_/./g" || true)
@@ -126,11 +154,7 @@ jobs:
               TLOTTIE_REF=$(extract_git_ref "dkaraush/tlottie")
               RUST_TOOLCHAIN=$(grep -Eo "RUST_TOOLCHAIN=[^ \\\\]+" "$DOCKERFILE" | head -n1 | cut -d= -f2 | tr -d "\"'\''" || true)
 
-              echo "Detected: boost=${BOOST_VER} ada=${ADA_REF:-auto} tg_owt=${TG_OWT_REF:-auto} tlottie=${TLOTTIE_REF:-auto} rust=${RUST_TOOLCHAIN:-default}"
-
-              has_lib() {
-                find /usr/local/lib /usr/local/lib64 /usr/lib /usr/lib64 -maxdepth 2 -name "$1" 2>/dev/null | grep -q .
-              }
+              echo "Detected: boost=${BOOST_VER} ada=${ADA_REF:-fallback} tg_owt=${TG_OWT_REF:-fallback} tlottie=${TLOTTIE_REF:-fallback} rust=${RUST_TOOLCHAIN:-default}"
 
               if ! has_lib "libboost_regex.a"; then
                 BOOST_UNDERSCORE="${BOOST_VER//./_}"
@@ -146,12 +170,14 @@ jobs:
                 )
               fi
 
-              if [[ -n "$ADA_REF" && -f /usr/src/tdesktop/cmake/external/ada/CMakeLists.txt ]]; then
+              if [[ -f /usr/src/tdesktop/cmake/external/ada/CMakeLists.txt ]] && ! has_cmake_config "ada"; then
                 ADA_DIR="$DEPS_DIR/ada"
                 rm -rf "$ADA_DIR"
                 git clone --depth 1 https://github.com/ada-url/ada.git "$ADA_DIR"
-                git -C "$ADA_DIR" fetch --depth 1 origin "$ADA_REF"
-                git -C "$ADA_DIR" checkout FETCH_HEAD
+                if [[ -n "$ADA_REF" ]]; then
+                  git -C "$ADA_DIR" fetch --depth 1 origin "$ADA_REF"
+                  git -C "$ADA_DIR" checkout FETCH_HEAD
+                fi
                 cmake -S "$ADA_DIR" -B "$ADA_DIR/build" -G Ninja \
                   -DCMAKE_BUILD_TYPE=Release \
                   -DCMAKE_INSTALL_PREFIX=/usr/local \
@@ -161,7 +187,7 @@ jobs:
                 cmake --install "$ADA_DIR/build"
               fi
 
-              if [[ -n "$TG_OWT_REF" ]]; then
+              if [[ -n "$TG_OWT_REF" ]] || { [[ -f /usr/src/tdesktop/cmake/external/webrtc/CMakeLists.txt ]] && ! has_cmake_config "tg_owt"; }; then
                 if pkg-config --exists libpipewire-0.3; then
                   PIPEWIRE_FLAG="-DTG_OWT_DLOPEN_PIPEWIRE=ON"
                 else
@@ -170,8 +196,10 @@ jobs:
                 TG_OWT_DIR="$DEPS_DIR/tg_owt"
                 rm -rf "$TG_OWT_DIR"
                 git clone --depth 1 https://github.com/desktop-app/tg_owt.git "$TG_OWT_DIR"
-                git -C "$TG_OWT_DIR" fetch --depth 1 origin "$TG_OWT_REF"
-                git -C "$TG_OWT_DIR" checkout FETCH_HEAD
+                if [[ -n "$TG_OWT_REF" ]]; then
+                  git -C "$TG_OWT_DIR" fetch --depth 1 origin "$TG_OWT_REF"
+                  git -C "$TG_OWT_DIR" checkout FETCH_HEAD
+                fi
                 git -C "$TG_OWT_DIR" submodule update --init --recursive --depth 1
                 cmake -S "$TG_OWT_DIR" -B "$TG_OWT_DIR/build" -G Ninja \
                   -DCMAKE_BUILD_TYPE=Release \
