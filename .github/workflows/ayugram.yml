@@ -246,7 +246,8 @@ jobs:
           set -euo pipefail
           ARCHIVE="AyuGram-Linux-x64-${RELEASE_TAG}.tar.gz"
           tar -C AyuGramDesktop/out/Release -czf "$ARCHIVE" AyuGram
-          gh release delete "$RELEASE_TAG" --yes --cleanup-tag || true
+          gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           gh release create "$RELEASE_TAG" "$ARCHIVE" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$RELEASE_TITLE" \
             --notes "Built from AyuGramDesktop commit \`${SOURCE_SHA}\`."
